@@ -1,4 +1,5 @@
 mod engine_client;
+mod shortcuts;
 mod view;
 
 use std::{rc::Rc, sync::Arc};
@@ -50,6 +51,7 @@ fn main() -> anyhow::Result<()> {
             }
         });
         Theme::change(ThemeMode::Dark, None, cx);
+        shortcuts::bind(cx);
         cx.bind_keys([
             KeyBinding::new("alt-pageup", PreviousPage, None),
             KeyBinding::new("alt-pagedown", NextPage, None),

@@ -15,7 +15,7 @@ use gpui_kit::component::{
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Editor, EditorState, Input, InputEditsEvent, InputState},
+    input::{Editor, EditorState, Input, InputEdit, InputEditsEvent, InputState, Rope},
     list::ListItem,
     menu::{PopupMenu, PopupMenuItem},
     progress::Progress,
@@ -33,6 +33,7 @@ use typzed_document::{Document, FileContent, MAIN_FILE};
 use typzed_protocol::{Diagnostic, JumpTarget, PageSize, Request, Response, Severity};
 
 use crate::engine_client::{EngineClient, EngineEvent};
+use crate::shortcuts::EditorCommand;
 
 actions!(
     typzed,
@@ -134,15 +135,26 @@ impl TypzedView {
             state.set_selected_item(Some(&TreeItem::new(MAIN_FILE, MAIN_FILE)), cx);
             state
         });
-        let subscription = cx.subscribe(&editor, |this, state, event: &InputEditsEvent, cx| {
-            if event
-                .edits()
-                .last()
-                .is_some_and(|(_, text)| text == state.read(cx).text())
-            {
-                this.editor_changed(event, cx);
-            }
-        });
+        let mut skipped_edit = false;
+        let subscription =
+            cx.subscribe(&editor, move |this, state, event: &InputEditsEvent, cx| {
+                let Some(last) = event.edits().last() else {
+                    return;
+                };
+                if &last.1 != state.read(cx).text() {
+                    skipped_edit = true;
+                    return;
+                }
+                // Rapid commands can queue several events before the first callback.
+                // The final delta alone cannot reconstruct the skipped edits.
+                let resync = std::mem::take(&mut skipped_edit);
+                let edits = if resync {
+                    std::slice::from_ref(last)
+                } else {
+                    event.edits()
+                };
+                this.editor_changed(edits, resync, cx);
+            });
         let cursor = cx.new(|cx| CursorStatus {
             editor: editor.clone(),
             _subscription: cx.observe(&editor, |_, _, cx| cx.notify()),
@@ -199,15 +211,19 @@ impl TypzedView {
         this
     }
 
-    fn editor_changed(&mut self, event: &InputEditsEvent, cx: &mut Context<Self>) {
+    fn editor_changed(
+        &mut self,
+        edits: &[(InputEdit, Rope)],
+        resync: bool,
+        cx: &mut Context<Self>,
+    ) {
         let before = self.document.revision();
         let dirty = self.document.is_dirty();
-        for (edit, text) in event.edits() {
+        for (edit, text) in edits {
             let Ok(current) = self.document.text(&self.current_file) else {
                 return;
             };
-            if current.len() + edit.new_end_byte != text.len() + edit.old_end_byte {
-                // Initial editor population can replay a full insertion into an already loaded file.
+            if resync || current.len() + edit.new_end_byte != text.len() + edit.old_end_byte {
                 let snapshot = text.to_string();
                 if current != snapshot {
                     let _ = self.document.set_text(&self.current_file, snapshot);
@@ -2097,6 +2113,10 @@ impl Render for TypzedView {
                     .child(div().flex_1().min_w_0().h_full().child(split)),
             )
             .child(self.render_status(cx))
+            .on_action(cx.listener(|this, command: &EditorCommand, window, cx| {
+                this.editor
+                    .update(cx, |editor, cx| command.apply(editor, window, cx));
+            }))
             .on_action(cx.listener(|this, _: &PreviousPage, _, cx| this.change_page(-1, cx)))
             .on_action(cx.listener(|this, _: &NextPage, _, cx| this.change_page(1, cx)))
             .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| {

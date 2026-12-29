@@ -8303,6 +8303,7 @@ dependencies = [
  "async-channel",
  "gpui-kit",
  "image",
+ "lsp-types",
  "serde_json",
  "tempfile",
  "typzed-document",

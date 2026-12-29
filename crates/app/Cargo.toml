@@ -10,6 +10,7 @@ arborium-typst.workspace = true
 async-channel.workspace = true
 gpui-kit.workspace = true
 image.workspace = true
+lsp-types = "0.97"
 serde_json.workspace = true
 tempfile.workspace = true
 typzed-document = { path = "../document" }
