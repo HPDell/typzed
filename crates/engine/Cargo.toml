@@ -1,0 +1,17 @@
+[package]
+name = "typzed-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs.workspace = true
+serde_json.workspace = true
+typst.workspace = true
+typst-as-lib.workspace = true
+typst-ide.workspace = true
+typst-layout.workspace = true
+typst-pdf.workspace = true
+typzed-document = { path = "../document" }
+typzed-protocol = { path = "../protocol" }
+typst-svg.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "typzed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arborium-typst.workspace = true
+async-channel.workspace = true
+gpui-kit.workspace = true
+image.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+typzed-document = { path = "../document" }
+typzed-engine = { path = "../engine" }
+typzed-protocol = { path = "../protocol" }
+typzed-preview = { path = "../preview" }
