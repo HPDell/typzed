@@ -2,10 +2,9 @@ name: Build and test
 
 on:
   push:
-    branches: [main, ci/build]
+    branches: ["ci/*", master]
   pull_request:
-    branches: [main]
-  workflow_dispatch:
+    branches: [master]
 
 permissions:
   contents: read
