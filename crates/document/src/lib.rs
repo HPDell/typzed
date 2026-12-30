@@ -1,3 +1,4 @@
+mod config;
 mod disk;
 pub use disk::checked_path;
 
@@ -15,6 +16,7 @@ use thiserror::Error;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 pub const MAIN_FILE: &str = "main.typ";
+const CONFIG_FILE: &str = ".typzed";
 const MAX_FILES: usize = 10_000;
 const MAX_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024;
@@ -58,8 +60,10 @@ pub enum DocumentError {
     EntryTooLarge { path: String },
     #[error("压缩包解压后的总大小超过限制")]
     ArchiveTooLarge,
-    #[error("文档缺少主文件 main.typ")]
+    #[error("文档缺少 Typst 主文件")]
     MissingMain,
+    #[error(".typzed 配置错误：{0}")]
+    InvalidConfig(String),
     #[error("文件已在外部修改或存在同名文件：{0}")]
     Conflict(String),
     #[error("文件已存在：{0}")]
@@ -77,7 +81,7 @@ pub enum DocumentError {
 #[derive(Debug, Clone)]
 pub struct Document {
     path: Option<PathBuf>,
-    main: String,
+    config: toml_edit::DocumentMut,
     disk: Option<disk::Disk>,
     files: BTreeMap<String, FileContent>,
     revision: u64,
@@ -97,7 +101,7 @@ impl Document {
         Self {
             path: None,
             files,
-            main: MAIN_FILE.to_owned(),
+            config: config::default_config(MAIN_FILE),
             disk: None,
             revision: 0,
             saved_revision: 0,
@@ -173,14 +177,12 @@ impl Document {
             }
             files.insert(name.clone(), decode_file(&name, bytes));
         }
-        if !files.contains_key(MAIN_FILE) {
-            return Err(DocumentError::MissingMain);
-        }
+        let config = config::load(&mut files)?;
         progress(100);
         Ok(Self {
             path: Some(path.to_path_buf()),
             files,
-            main: MAIN_FILE.to_owned(),
+            config,
             disk: None,
             revision: 0,
             saved_revision: 0,
@@ -316,7 +318,8 @@ impl Document {
     }
 
     fn check_destination(&self, path: &str) -> Result<(), DocumentError> {
-        if !self.matching_paths(path).is_empty()
+        if path.split('/').next() == Some(CONFIG_FILE)
+            || !self.matching_paths(path).is_empty()
             || path
                 .match_indices('/')
                 .any(|(index, _)| self.files.contains_key(&path[..index]))
@@ -361,14 +364,13 @@ impl Document {
         {
             let mut temporary =
                 NamedTempFile::new_in(target.parent().unwrap_or_else(|| Path::new(".")))?;
-            temporary.write_all(self.text(&self.main)?.as_bytes())?;
+            temporary.write_all(self.text(self.main_file())?.as_bytes())?;
             temporary.persist(&target).map_err(|error| error.error)?;
             return Ok(self.revision);
         }
-        if self.main != MAIN_FILE
-            || target
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
+        if target
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
         {
             return Err(DocumentError::InvalidPath(target.display().to_string()));
         }
@@ -380,6 +382,8 @@ impl Document {
             let options = SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated)
                 .unix_permissions(0o644);
+            writer.start_file(CONFIG_FILE, options)?;
+            writer.write_all(self.config.to_string().as_bytes())?;
             for (path, content) in &self.files {
                 writer.start_file(path, options)?;
                 writer.write_all(content.bytes())?;
@@ -487,10 +491,12 @@ mod tests {
         fs::write(root.join(MAIN_FILE), "main").unwrap();
         let mut single = Document::open(&chapter).unwrap();
         assert_eq!(single.files().len(), 1);
+        assert!(single.set_main("chapter.typ").is_err());
         assert_eq!(single.dependency_root(), Some(root.as_path()));
         assert_eq!(single.output_path(), Some(root.join("chapter.pdf")));
         single.set_text("chapter.typ", "edited".into()).unwrap();
         single.save(Some(&chapter)).unwrap();
+        assert!(!root.join(CONFIG_FILE).exists());
         assert!(!single.is_dirty());
         let mut folder = Document::open(&root).unwrap();
         assert_eq!(folder.main_file(), MAIN_FILE);
@@ -512,7 +518,113 @@ mod tests {
         assert!(!entry.exists());
         folder.save(None).unwrap();
         assert!(entry.is_file());
+        assert_eq!(
+            fs::read_to_string(directory.path().join(CONFIG_FILE)).unwrap(),
+            "main = \"main.typ\"\n"
+        );
         assert!(!folder.is_dirty());
+    }
+
+    #[test]
+    fn project_entry_survives_folder_and_archive_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir(root.join("chapters")).unwrap();
+        fs::write(root.join(MAIN_FILE), "main").unwrap();
+        fs::write(root.join("chapters/正文.typ"), "chapter").unwrap();
+        let config = root.join(CONFIG_FILE);
+        fs::write(
+            &config,
+            "main = 'main.typ' # entry\n[custom]\nflag = true\n",
+        )
+        .unwrap();
+        let mut folder = Document::open(root).unwrap();
+        folder.set_main("chapters/正文.typ").unwrap();
+        assert!(folder.is_dirty());
+        assert!(folder.remove("chapters").is_err());
+        folder.save(None).unwrap();
+        let saved = fs::read_to_string(&config).unwrap();
+        assert!(saved.contains("# entry"));
+        assert!(saved.contains("[custom]\nflag = true"));
+        let mut folder = Document::open(root).unwrap();
+        assert_eq!(folder.main_file(), "chapters/正文.typ");
+        assert_eq!(
+            folder.output_path(),
+            Some(root.canonicalize().unwrap().join("chapters/正文.pdf"))
+        );
+        let path = root.join("book.typz");
+        folder.save(Some(&path)).unwrap();
+        let mut archive = Document::open(&path).unwrap();
+        assert_eq!(archive.main_file(), "chapters/正文.typ");
+        archive.set_main(MAIN_FILE).unwrap();
+        archive.save(None).unwrap();
+        let mut zip = ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        let mut source = String::new();
+        zip.by_name(CONFIG_FILE)
+            .unwrap()
+            .read_to_string(&mut source)
+            .unwrap();
+        assert!(source.contains("main = \"main.typ\" # entry"));
+        assert!(source.contains("flag = true"));
+        assert_eq!(Document::open(&path).unwrap().main_file(), MAIN_FILE);
+    }
+
+    #[test]
+    fn legacy_archive_gains_config_on_save_and_accepts_non_default_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy.typz");
+        let mut writer = ZipWriter::new(fs::File::create(&path).unwrap());
+        for name in [MAIN_FILE, "chapter.typ"] {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"source").unwrap();
+        }
+        writer.finish().unwrap();
+        let mut document = Document::open(&path).unwrap();
+        assert_eq!(document.main_file(), MAIN_FILE);
+        assert!(!document.is_dirty());
+        document.set_main("chapter.typ").unwrap();
+        document.remove(MAIN_FILE).unwrap();
+        document.save(None).unwrap();
+        let reopened = Document::open(path).unwrap();
+        assert_eq!(reopened.main_file(), "chapter.typ");
+        assert!(reopened.file(MAIN_FILE).is_none());
+    }
+
+    #[test]
+    fn invalid_config_and_external_edits_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join(CONFIG_FILE);
+        fs::write(root.join(MAIN_FILE), "main").unwrap();
+        fs::write(root.join("other.typ"), "other").unwrap();
+        for source in [
+            "main = 1",
+            "main = 'missing.typ'",
+            "main = '../main.typ'",
+            "main = '/main.typ'",
+            "main = [",
+            "main = 'file.pdf'",
+        ] {
+            fs::write(&path, source).unwrap();
+            assert!(matches!(
+                Document::open(root),
+                Err(DocumentError::InvalidConfig(_))
+            ));
+        }
+        fs::write(&path, "main = 'main.typ'").unwrap();
+        let mut document = Document::open(root).unwrap();
+        document.set_main("other.typ").unwrap();
+        fs::write(&path, "main = 'main.typ' # changed externally").unwrap();
+        assert!(
+            matches!(document.save(None), Err(DocumentError::Conflict(name)) if name == CONFIG_FILE)
+        );
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .contains("changed externally")
+        );
     }
 
     #[test]

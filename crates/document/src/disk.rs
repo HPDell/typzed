@@ -46,6 +46,10 @@ impl Document {
             paths.push(path.clone());
         } else {
             collect_files(&root, &mut paths)?;
+            let config = root.join(CONFIG_FILE);
+            if stamp(&config)?.is_some() {
+                paths.push(config);
+            }
         }
         let mut files = BTreeMap::new();
         let mut originals = BTreeMap::new();
@@ -71,27 +75,16 @@ impl Document {
             files.insert(name.clone(), decode_file(&name, bytes));
             progress(((index + 1) * 99 / paths.len()) as u8);
         }
-        let main = if files.contains_key(MAIN_FILE) {
-            MAIN_FILE.to_owned()
-        } else {
-            files
-                .keys()
-                .find(|name| is_typ(name))
-                .cloned()
-                .unwrap_or_else(|| MAIN_FILE.to_owned())
-        };
         let mut changes = BTreeSet::new();
-        if !files.contains_key(&main) {
-            files.insert(main.clone(), FileContent::Text(String::new()));
-            changes.insert(main.clone());
+        if !files.contains_key(CONFIG_FILE) && !files.keys().any(|name| is_typ(name)) {
+            files.insert(MAIN_FILE.to_owned(), FileContent::Text(String::new()));
+            changes.insert(MAIN_FILE.to_owned());
         }
-        if files[&main].as_text().is_none() {
-            return Err(DocumentError::InvalidUtf8(main));
-        }
+        let config = config::load(&mut files)?;
         progress(100);
         Ok(Self {
             path: Some(path),
-            main,
+            config,
             disk: Some(Disk {
                 root,
                 single,
@@ -102,10 +95,6 @@ impl Document {
             revision: 0,
             saved_revision: 0,
         })
-    }
-
-    pub fn main_file(&self) -> &str {
-        &self.main
     }
 
     pub fn root(&self) -> Option<&Path> {
@@ -120,29 +109,11 @@ impl Document {
     }
 
     pub(super) fn entry_path(&self) -> Option<PathBuf> {
-        self.root().map(|root| root.join(&self.main))
+        self.root().map(|root| root.join(self.main_file()))
     }
 
     pub fn output_path(&self) -> Option<PathBuf> {
         self.entry_path().map(|path| path.with_extension("pdf"))
-    }
-
-    pub fn set_main(&mut self, path: &str) -> Result<(), DocumentError> {
-        if self.disk.as_ref().is_none_or(|disk| disk.single) || !is_typ(path) {
-            return Err(DocumentError::InvalidPath(path.to_owned()));
-        }
-        self.text(path)?;
-        self.main = path.to_owned();
-        self.touch();
-        Ok(())
-    }
-
-    pub fn is_entry(&self, path: &str) -> bool {
-        self.main == path
-            || self
-                .main
-                .strip_prefix(path)
-                .is_some_and(|suffix| suffix.starts_with('/'))
     }
 
     pub(super) fn mark_changed(&mut self, path: &str) {
@@ -153,6 +124,9 @@ impl Document {
 
     pub(super) fn save_disk(&mut self) -> Result<u64, DocumentError> {
         let disk = self.disk.as_mut().unwrap();
+        if !disk.single && !disk.originals.contains_key(CONFIG_FILE) {
+            disk.changes.insert(CONFIG_FILE.to_owned());
+        }
         // Validate every pending path before writing, including new files and moved resources.
         for name in &disk.changes {
             let file = checked_path(&disk.root, name)?;
@@ -161,8 +135,19 @@ impl Document {
             }
         }
         let mut staged = Vec::new();
-        for name in &disk.changes {
-            let Some(content) = self.files.get(name) else {
+        // Persist the configuration after its target, including newly created entries.
+        let config = self.config.to_string();
+        let paths = disk
+            .changes
+            .iter()
+            .filter(|name| name.as_str() != CONFIG_FILE)
+            .chain(disk.changes.get(CONFIG_FILE));
+        for name in paths {
+            let content = if name == CONFIG_FILE {
+                config.as_bytes()
+            } else if let Some(content) = self.files.get(name) {
+                content.bytes()
+            } else {
                 continue;
             };
             let file = disk.root.join(name);
@@ -173,7 +158,7 @@ impl Document {
                 temp.as_file()
                     .set_permissions(fs::metadata(&file)?.permissions())?;
             }
-            temp.write_all(content.bytes())?;
+            temp.write_all(content)?;
             temp.as_file().sync_all()?;
             staged.push((name.clone(), file, temp));
         }

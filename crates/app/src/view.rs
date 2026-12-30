@@ -758,26 +758,26 @@ impl TypzedView {
         };
         let protected = self.document.is_entry(path);
         let mut menu = menu;
-        if self.document.root().is_some()
-            && self.document.dependency_root().is_none()
-            && path.ends_with(".typ")
-            && !protected
-            && !folder
-        {
+        if !folder && !protected && self.document.can_set_main(path) {
             let entry = path.to_owned();
             menu = menu
                 .item(
-                    PopupMenuItem::new("设为编译入口")
+                    PopupMenuItem::new("设为主文件")
                         .icon(IconName::FileCode)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             match this.document.set_main(&entry) {
                                 Ok(()) => {
-                                    this.send(Request::SetMain {
+                                    this.saved_output = None;
+                                    match this.send(Request::SetMain {
                                         path: entry.clone(),
-                                    })
-                                    .ok();
-                                    this.schedule_compile(cx);
-                                    this.status = format!("编译入口已设为 {entry}");
+                                    }) {
+                                        Ok(()) => {
+                                            this.status = format!("已设为主文件 · {entry}");
+                                            this.compile_task = None;
+                                            this.request_compile(cx);
+                                        }
+                                        Err(error) => this.status = error.to_string(),
+                                    }
                                 }
                                 Err(error) => this.status = error.to_string(),
                             }
@@ -1159,9 +1159,7 @@ impl TypzedView {
             .and_then(Path::parent)
             .unwrap_or_else(|| Path::new("."));
         let directory = self.document.root().unwrap_or(directory);
-        let extension = if self.document.root().is_some()
-            && (self.document.dependency_root().is_some() || self.document.main_file() != MAIN_FILE)
-        {
+        let extension = if self.document.dependency_root().is_some() {
             "typ"
         } else {
             "typz"
@@ -1480,7 +1478,8 @@ impl TypzedView {
                         let path = entry.item().id.to_string();
                         let folder = entry.is_folder();
                         let label = entry.item().label.clone();
-                        view.update(cx, |_, cx| {
+                        view.update(cx, |this, cx| {
+                            let main = path == this.document.main_file();
                             ListItem::new(ix)
                                 .pl(px(10. + entry.depth() as f32 * 15.))
                                 .text_size(px(13.))
@@ -1497,7 +1496,15 @@ impl TypzedView {
                                         } else {
                                             file_icon(&path)
                                         })
-                                        .child(div().truncate().child(label)),
+                                        .child(div().truncate().child(label))
+                                        .when(main, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().primary)
+                                                    .child("主文件"),
+                                            )
+                                        }),
                                 )
                                 .when(!folder, |item| {
                                     item.on_click(cx.listener(move |this, _, window, cx| {
